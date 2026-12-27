@@ -16,6 +16,12 @@ Sunucudaki tüm kayıtlı **PHP-FPM** ve **LiteSpeed / OpenLiteSpeed LSPHP** iş
 
 ---
 
+## Ekran Görüntüsü
+
+![BetaLoader Plesk Eklentisi](./screen/betaloader-plesk.png)
+
+---
+
 ## Tek Satır Plesk Kurulumu
 
 Plesk sunucunuzda `root` SSH oturumunda çalıştırın:

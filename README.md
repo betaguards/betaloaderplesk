@@ -16,6 +16,12 @@ Official **Plesk Obsidian** extension to install, monitor, update, and remove **
 
 ---
 
+## Screenshot
+
+![BetaLoader Plesk Extension](./screen/betaloader-plesk.png)
+
+---
+
 ## One-Line Plesk Installation
 
 Run as `root` via SSH on your Plesk server:
