@@ -1,0 +1,182 @@
+<?php
+$handlers = is_array($this->handlers) ? $this->handlers : [];
+$totalCount = count($handlers);
+$supportedCount = 0;
+$installedCount = 0;
+foreach ($handlers as $h) {
+    $isSup = !isset($h['supported']) || !empty($h['supported']);
+    if ($isSup) {
+        $supportedCount++;
+    }
+    if (!empty($h['loaded'])) {
+        $installedCount++;
+    }
+}
+$assetVer = '1.0.5.1';
+$installUrl = pm_Context::getActionUrl('index', 'install');
+$uninstallUrl = pm_Context::getActionUrl('index', 'uninstall');
+?>
+<link rel="stylesheet" type="text/css" href="<?php echo $this->escape(pm_Context::getBaseUrl() . 'css/betaloader-plesk.css?v=' . $assetVer); ?>">
+<script src="<?php echo $this->escape(pm_Context::getBaseUrl() . 'js/betaguard-plesk.js?v=' . $assetVer); ?>" defer></script>
+<section class="bl-page" aria-label="BetaLoader Yönetimi">
+  <header class="bl-header">
+    <div class="bl-brand">
+      <img class="bl-brand-logo" src="<?php echo $this->escape(pm_Context::getBaseUrl() . 'images/logo-32.png'); ?>" alt="BetaLoader" width="36" height="36">
+      <div class="bl-brand-text">
+        <h2 class="bl-title">BetaLoader</h2>
+        <p class="bl-subtitle">Plesk'te kayıtlı tüm PHP işleyicileri (PHP-FPM, FastCGI, CGI, Atanmış FPM ve LiteSpeed LSPHP) listelenir. PHP 8.1–8.6 işleyicilerine tek tıkla kurulur ve ilgili PHP Ayarları → Uzantılar sekmesinde betaguard_lin_8.X olarak aktif görünür.</p>
+      </div>
+    </div>
+    <div class="bl-stats" aria-label="Kurulum Özeti">
+      <span class="bl-stat-chip">
+        <span class="bl-stat-label">Toplam Grup</span>
+        <strong class="bl-stat-value"><?php echo (int) $totalCount; ?></strong>
+      </span>
+      <span class="bl-stat-chip">
+        <span class="bl-stat-label">Desteklenen</span>
+        <strong class="bl-stat-value"><?php echo (int) $supportedCount; ?></strong>
+      </span>
+      <span class="bl-stat-chip bl-stat-chip-ok">
+        <span class="bl-dot bl-dot-ok" aria-hidden="true"></span>
+        <span class="bl-stat-label">Kurulu</span>
+        <strong class="bl-stat-value"><?php echo (int) $installedCount; ?></strong>
+      </span>
+    </div>
+  </header>
+
+  <div id="bg-update-banner" class="bl-alert bl-alert-info" role="status" aria-live="polite" data-check-url="<?php echo $this->escape(pm_Context::getActionUrl('index', 'check-update')); ?>" hidden></div>
+  <div id="bg-status-box" class="bl-alert bl-alert-info" role="status" aria-live="polite" hidden></div>
+
+  <div class="bl-meta-bar">
+    <span class="bl-meta-count" id="bl-visible-count">Toplam <?php echo (int) $totalCount; ?> öğe</span>
+    <span class="bl-meta-page">GitHub: <a class="bl-link" href="https://github.com/betaguards/betaloader/releases" target="_blank" rel="noopener noreferrer">betaguards/betaloader</a></span>
+  </div>
+
+  <div class="bl-toolbar">
+    <div class="bl-toolbar-actions">
+      <button type="button" class="bl-btn bl-btn-primary" id="bg-btn-install" data-action-url="<?php echo $this->escape($installUrl); ?>">Tümünü Kur (8.1–8.6)</button>
+      <button type="button" class="bl-btn bl-btn-default" id="bg-btn-update" data-action-url="<?php echo $this->escape(pm_Context::getActionUrl('index', 'update')); ?>">Son Sürüme Güncelle</button>
+      <button type="button" class="bl-btn bl-btn-default" id="bg-btn-check-update" data-action-url="<?php echo $this->escape(pm_Context::getActionUrl('index', 'check-update')); ?>">Güncelleme Denetle</button>
+      <button type="button" class="bl-btn bl-btn-danger-ghost" id="bg-btn-uninstall" data-action-url="<?php echo $this->escape($uninstallUrl); ?>">Tümünü Kaldır</button>
+    </div>
+    <div class="bl-toolbar-search">
+      <label class="bl-sr-only" for="bl-filter-type">İşleyici filtresi</label>
+      <select id="bl-filter-type" class="bl-select" aria-label="İşleyici filtresi">
+        <option value="all">Tümü</option>
+        <option value="supported">Desteklenen (8.1–8.6)</option>
+        <option value="php-fpm">PHP-FPM</option>
+        <option value="lsphp">LSPHP</option>
+        <option value="installed">Kurulu</option>
+        <option value="missing">Kurulu Değil</option>
+        <option value="unsupported">Desteklenmiyor</option>
+      </select>
+      <label class="bl-sr-only" for="bl-search-input">İşleyici veya sürüm ara</label>
+      <input type="search" id="bl-search-input" class="bl-search-input" placeholder="Sürüm, işleyici veya yol ara..." autocomplete="off">
+    </div>
+  </div>
+
+  <div class="bl-table-card">
+    <table class="bl-table" id="bl-handlers-table">
+      <thead>
+        <tr>
+          <th class="bl-col-handler">İşleyici ve Bağlı Modlar</th>
+          <th class="bl-col-version">PHP Sürümü</th>
+          <th class="bl-col-binary">İkili / INI Yolu</th>
+          <th class="bl-col-status">Durum</th>
+          <th class="bl-col-actions">İşlem</th>
+        </tr>
+      </thead>
+      <tbody>
+        <?php if (empty($handlers)): ?>
+          <tr class="bl-empty-row">
+            <td colspan="5">PHP işleyicisi algılanmadı. Tarayıp kurmak için <strong>Tümünü Kur (8.1–8.6)</strong> butonunu kullanın.</td>
+          </tr>
+        <?php else: ?>
+          <?php foreach ($handlers as $item): ?>
+            <?php
+              $handler = (string) ($item['handler'] ?? '-');
+              $isLsphp = ($handler === 'lsphp');
+              $version = (string) ($item['version'] ?? '-');
+              $binary = (string) ($item['binary'] ?? '-');
+              $phpIni = (string) ($item['php_ini'] ?? '');
+              $loaded = !empty($item['loaded']);
+              $supported = !isset($item['supported']) || !empty($item['supported']);
+              $loaderVer = (string) ($item['loader_version'] ?? '');
+              $subHandlers = is_array($item['handlers'] ?? null) ? $item['handlers'] : [];
+              $primaryId = (string) ($item['primary_id'] ?? '');
+              $majorMinor = preg_match('/^(\d+\.\d+)/', $version, $m) ? $m[1] : $version;
+              $idTokens = [];
+              foreach ($subHandlers as $sh) {
+                  $idTokens[] = (string) ($sh['id'] ?? '');
+              }
+              $searchHaystack = strtolower($handler . ' ' . $version . ' ' . $binary . ' ' . $phpIni . ' ' . implode(' ', $idTokens) . ' ' . ($supported ? ($loaded ? 'kurulu installed ' . $loaderVer : 'kurulu değil not installed') : 'desteklenmiyor unsupported'));
+            ?>
+            <tr class="bl-row <?php echo $supported ? '' : 'bl-row-muted'; ?>" data-handler="<?php echo $this->escape($handler); ?>" data-loaded="<?php echo $loaded ? '1' : '0'; ?>" data-supported="<?php echo $supported ? '1' : '0'; ?>" data-search="<?php echo $this->escape($searchHaystack); ?>">
+              <td class="bl-col-handler">
+                <div class="bl-handler-cell">
+                  <span class="bl-badge-icon <?php echo !$supported ? 'bl-badge-muted' : ($isLsphp ? 'bl-badge-lsphp' : 'bl-badge-fpm'); ?>" aria-hidden="true"><?php echo $isLsphp ? 'LS' : 'PHP'; ?></span>
+                  <div class="bl-handler-info">
+                    <span class="bl-handler-name">
+                      <?php if ($primaryId !== ''): ?>
+                        <a class="bl-link" href="<?php echo $this->escape('/cp/php/extensions/id/' . rawurlencode($primaryId)); ?>"><?php echo $isLsphp ? 'LiteSpeed LSPHP ' . $this->escape($majorMinor) : 'Plesk PHP ' . $this->escape($majorMinor); ?></a>
+                      <?php else: ?>
+                        <?php echo $isLsphp ? 'LiteSpeed LSPHP ' . $this->escape($majorMinor) : 'Plesk PHP ' . $this->escape($majorMinor); ?>
+                      <?php endif; ?>
+                    </span>
+                    <?php if (!empty($subHandlers)): ?>
+                      <div class="bl-handler-chips">
+                        <?php foreach ($subHandlers as $sh): ?>
+                          <?php
+                            $shId = (string) ($sh['id'] ?? '');
+                            $shEn = !empty($sh['enabled']);
+                          ?>
+                          <a class="bl-chip-link <?php echo $shEn ? 'bl-chip-on' : 'bl-chip-off'; ?>" href="<?php echo $this->escape('/cp/php/extensions/id/' . rawurlencode($shId)); ?>" title="Plesk Uzantılar sayfasını aç"><?php echo $this->escape($shId); ?></a>
+                        <?php endforeach; ?>
+                      </div>
+                    <?php else: ?>
+                      <span class="bl-handler-sub"><?php echo $this->escape($handler); ?></span>
+                    <?php endif; ?>
+                  </div>
+                </div>
+              </td>
+              <td class="bl-col-version">
+                <span class="bl-ver-pill">PHP <?php echo $this->escape($version); ?></span>
+              </td>
+              <td class="bl-col-binary">
+                <code class="bl-code-path"><?php echo $this->escape($binary); ?></code>
+                <?php if ($phpIni !== ''): ?>
+                  <div class="bl-ini-sub"><?php echo $this->escape($phpIni); ?></div>
+                <?php endif; ?>
+              </td>
+              <td class="bl-col-status">
+                <?php if (!$supported): ?>
+                  <span class="bl-status bl-status-unsup">Desteklenmiyor (8.1–8.6)</span>
+                <?php elseif ($loaded): ?>
+                  <span class="bl-status bl-status-ok">
+                    <span class="bl-dot bl-dot-ok" aria-hidden="true"></span>
+                    <span>Etkin (<?php echo $this->escape($loaderVer !== '' ? $loaderVer : 'v1.0.05'); ?>)</span>
+                  </span>
+                <?php else: ?>
+                  <span class="bl-status bl-status-idle">
+                    <span class="bl-dot bl-dot-idle" aria-hidden="true"></span>
+                    <span>Kurulu değil</span>
+                  </span>
+                <?php endif; ?>
+              </td>
+              <td class="bl-col-actions">
+                <?php if (!$supported): ?>
+                  <span class="bl-muted-dash">—</span>
+                <?php elseif ($loaded): ?>
+                  <button type="button" class="bl-btn bl-btn-sm bl-btn-danger-ghost bl-row-action" data-mode="uninstall" data-action-url="<?php echo $this->escape($uninstallUrl); ?>" data-binary="<?php echo $this->escape($binary); ?>" aria-label="<?php echo $this->escape($binary); ?> kaldır">Kaldır</button>
+                <?php else: ?>
+                  <button type="button" class="bl-btn bl-btn-sm bl-btn-primary bl-row-action" data-mode="install" data-action-url="<?php echo $this->escape($installUrl); ?>" data-binary="<?php echo $this->escape($binary); ?>" aria-label="<?php echo $this->escape($binary); ?> kur">Kur</button>
+                <?php endif; ?>
+              </td>
+            </tr>
+          <?php endforeach; ?>
+        <?php endif; ?>
+      </tbody>
+    </table>
+    <div class="bl-no-match" id="bl-no-match" hidden>Arama veya filtre kriterlerine uyan işleyici bulunamadı.</div>
+  </div>
+</section>

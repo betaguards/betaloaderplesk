@@ -1,0 +1,458 @@
+#!/usr/bin/env bash
+# BetaLoader Plesk Obsidian Extension root helper (sbin/betaguardctl)
+set -euo pipefail
+
+ACTION="${1:-status}"
+ARG2="${2:-}"
+INSTALL_URL="https://raw.githubusercontent.com/betaguards/betaloader/main/install.sh"
+RELEASES_API="https://api.github.com/repos/betaguards/betaloader/releases/latest"
+
+fetch_latest_meta() {
+  local json tag url
+  json="$(curl -fsSL --max-time 15 -H "Accept: application/vnd.github+json" "$RELEASES_API" 2>/dev/null || true)"
+  if command -v python3 >/dev/null 2>&1 && [[ -n "$json" ]]; then
+    printf '%s' "$json" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    print((d.get("tag_name") or "") + "\t" + (d.get("html_url") or ""))
+except Exception:
+    print("\t")
+'
+    return 0
+  fi
+  tag="$(printf '%s' "$json" | tr -d '\r\n' | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  url=""
+  [[ -n "$tag" ]] && url="https://github.com/betaguards/betaloader/releases/tag/${tag}"
+  printf '%s\t%s\n' "$tag" "$url"
+}
+
+ver_norm() {
+  local v="${1#v}"
+  printf '%s' "$v"
+}
+
+probe_php_ver() {
+  local bin="$1"
+  if [[ "$bin" == *lsphp* ]]; then
+    "$bin" -v 2>/dev/null | sed -n 's/^PHP \([0-9][0-9.]*\).*/\1/p' | head -n 1
+  else
+    "$bin" -r 'echo PHP_VERSION;' 2>/dev/null || true
+  fi
+}
+
+probe_loader_ver() {
+  local bin="$1"
+  local v=""
+  if [[ "$bin" == *lsphp* ]]; then
+    v="$("$bin" -v 2>/dev/null | sed -n 's/.*BetaGuard \(v[0-9][0-9.]*\).*/\1/p' | head -n 1 || true)"
+    if [[ -z "$v" ]]; then
+      v="$("$bin" -i 2>/dev/null | sed -n 's/^Yükleyici Sürümü => \(v[0-9][0-9.]*\).*/\1/p' | head -n 1 || true)"
+    fi
+    printf '%s' "$v"
+  else
+    v="$("$bin" -r 'echo function_exists("betaguard_loader_version") ? betaguard_loader_version() : "";' 2>/dev/null || true)"
+    if [[ -z "$v" ]]; then
+      v="$("$bin" -v 2>/dev/null | sed -n 's/.*BetaGuard \(v[0-9][0-9.]*\).*/\1/p' | head -n 1 || true)"
+    fi
+    printf '%s' "$v"
+  fi
+}
+
+strip_stray_betaguard_from_ini() {
+  local php_ini="$1"
+  [[ -n "$php_ini" && "$php_ini" != "(none)" && -f "$php_ini" ]] || return 0
+  if ! grep -iq 'betaguard' "$php_ini" 2>/dev/null; then
+    return 0
+  fi
+  local tmp_ini
+  tmp_ini="$(mktemp /tmp/betaguard_ini.XXXXXX)"
+  awk '
+    /^; BEGIN BetaGuard Loader$/ { skip=1; next }
+    /^; END BetaGuard Loader$/   { skip=0; next }
+    skip { next }
+    tolower($0) ~ /betaguard/ { next }
+    { print }
+  ' "$php_ini" > "$tmp_ini"
+  cat "$tmp_ini" > "$php_ini"
+  rm -f "$tmp_ini"
+}
+
+emit_status_json() {
+  python3 - <<'PY'
+import json
+import os
+import re
+import subprocess
+
+def probe_ver(bin_path, is_lsphp):
+    try:
+        if is_lsphp:
+            out = subprocess.check_output([bin_path, "-v"], stderr=subprocess.DEVNULL, text=True, timeout=5)
+            m = re.search(r"^PHP\s+([0-9][0-9.]*)", out, re.M)
+            return m.group(1) if m else "unknown"
+        return subprocess.check_output([bin_path, "-r", "echo PHP_VERSION;"], stderr=subprocess.DEVNULL, text=True, timeout=5).strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+def probe_loader(bin_path, is_lsphp):
+    try:
+        if is_lsphp:
+            out = subprocess.check_output([bin_path, "-v"], stderr=subprocess.DEVNULL, text=True, timeout=5)
+            m = re.search(r"BetaGuard\s+(v[0-9][0-9.]*)", out)
+            if m:
+                return m.group(1)
+            info = subprocess.check_output([bin_path, "-i"], stderr=subprocess.DEVNULL, text=True, timeout=5)
+            m2 = re.search(r"Yükleyici Sürümü\s*=>\s*(v[0-9][0-9.]*)", info)
+            return m2.group(1) if m2 else ""
+        out = subprocess.check_output(
+            [bin_path, "-r", 'echo function_exists("betaguard_loader_version") ? betaguard_loader_version() : "";'],
+            stderr=subprocess.DEVNULL, text=True, timeout=5
+        ).strip()
+        if out:
+            return out
+        ver_out = subprocess.check_output([bin_path, "-v"], stderr=subprocess.DEVNULL, text=True, timeout=5)
+        m = re.search(r"BetaGuard\s+(v[0-9][0-9.]*)", ver_out)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+def is_supported_mm(mm):
+    return mm in {"8.1", "8.2", "8.3", "8.4", "8.5", "8.6"}
+
+groups = {}
+order = []
+
+def ensure_group(key, handler, version, mm, binary, php_ini):
+    if key not in groups:
+        groups[key] = {
+            "handler": handler,
+            "version": version,
+            "mm": mm,
+            "binary": binary,
+            "php_ini": php_ini,
+            "supported": is_supported_mm(mm),
+            "loaded": False,
+            "loader_version": "",
+            "handlers": [],
+            "primary_id": "",
+            "enabled_any": False,
+        }
+        order.append(key)
+    return groups[key]
+
+# 1. Read complete registered handler list from Plesk
+try:
+    raw = subprocess.check_output(["plesk", "bin", "php_handler", "--list"], stderr=subprocess.DEVNULL, text=True, timeout=10)
+except Exception:
+    raw = ""
+
+for ln in raw.splitlines():
+    s = ln.strip()
+    if not s or s.startswith("id:"):
+        continue
+    parts = re.split(r"\s{2,}", s)
+    if len(parts) < 10:
+        continue
+    hid, display, full_ver, mm, htype, cgi_bin, php_cli, php_ini, custom, status = parts[:10]
+    is_ls = ("lsphp" in hid.lower() or "lsphp" in php_cli.lower() or "lsphp" in php_ini.lower())
+    htag = "lsphp" if is_ls else "php-fpm"
+    # Group by php.ini so handlers sharing the exact same config stay clearly linked
+    g = ensure_group(php_ini, htag, full_ver, mm, php_cli, php_ini)
+    if is_ls and g["handler"] != "lsphp" and g["binary"] == php_cli:
+        # Shared CLI/INI (e.g. lsphp-8.5 sharing /opt/plesk/php/8.5)
+        pass
+    g["handlers"].append({
+        "id": hid,
+        "display": display,
+        "type": htype,
+        "enabled": (status.lower() == "enabled"),
+    })
+    if not g["primary_id"] and status.lower() == "enabled":
+        g["primary_id"] = hid
+    if status.lower() == "enabled":
+        g["enabled_any"] = True
+
+# 2. Also include any local Plesk / LSPHP 8.1-8.6 binary not registered in php_handler
+seen_bins = {g["binary"] for g in groups.values()}
+for mm in ("8.1", "8.2", "8.3", "8.4", "8.5", "8.6"):
+    nodot = mm.replace(".", "")
+    for b, htag, ini in (
+        (f"/opt/plesk/php/{mm}/bin/php", "php-fpm", f"/opt/plesk/php/{mm}/etc/php.ini"),
+        (f"/usr/local/lsws/lsphp{nodot}/bin/lsphp", "lsphp", f"/usr/local/lsws/lsphp{nodot}/etc/php.ini"),
+        (f"/usr/local/lsws/lsphp{nodot}/bin/php", "lsphp", f"/usr/local/lsws/lsphp{nodot}/etc/php.ini"),
+    ):
+        if os.path.isfile(b) and os.access(b, os.X_OK) and b not in seen_bins and ini not in groups:
+            ver = probe_ver(b, htag == "lsphp")
+            ensure_group(ini, htag, ver, mm, b, ini)
+            seen_bins.add(b)
+
+items = []
+for key in order:
+    g = groups[key]
+    if not g["primary_id"] and g["handlers"]:
+        g["primary_id"] = g["handlers"][0]["id"]
+    b = g["binary"]
+    if g["handler"] == "lsphp" and os.path.isfile(b.replace("/bin/php", "/bin/lsphp")):
+        probe_b = b.replace("/bin/php", "/bin/lsphp")
+    else:
+        probe_b = b
+    is_ls = ("lsphp" in probe_b)
+    if os.path.isfile(probe_b) and os.access(probe_b, os.X_OK):
+        if g["version"] in ("", "unknown"):
+            g["version"] = probe_ver(probe_b, is_ls)
+        if g["supported"]:
+            lver = probe_loader(probe_b, is_ls)
+            g["loaded"] = bool(lver)
+            g["loader_version"] = lver
+    items.append(g)
+
+# Sort: supported first (newest PHP first, php-fpm/lsphp grouped), then unsupported (newest first)
+def sort_key(x):
+    try:
+        vparts = tuple(int(p) for p in x["version"].split(".")[:3])
+    except Exception:
+        vparts = (0, 0, 0)
+    return (0 if x["supported"] else 1, -vparts[0], -vparts[1], -vparts[2], 0 if x["handler"] == "lsphp" else 1)
+
+items.sort(key=sort_key)
+print(json.dumps(items, ensure_ascii=False))
+PY
+}
+
+validate_bin() {
+  local bin="$1"
+  if [[ "$bin" =~ ^/opt/plesk/php/8\.[1-6]/bin/php$ || "$bin" =~ ^/usr/local/lsws/lsphp8[1-6]/bin/(lsphp|php)$ ]]; then
+    [[ -x "$bin" ]] && return 0
+  fi
+  echo "Invalid or missing PHP binary: $bin" >&2
+  return 1
+}
+
+read_ini_val() {
+  local bin="$1"
+  local pattern="$2"
+  "$bin" -i 2>/dev/null | sed -n "s/^${pattern} => \\([^ ]*\\).*/\\1/p" | head -n 1
+}
+
+reload_handler() {
+  local bin="$1"
+  local mm="$2"
+  if [[ "$bin" == *lsphp* ]]; then
+    if [[ -x /usr/local/lsws/bin/lswsctrl ]]; then
+      /usr/local/lsws/bin/lswsctrl reload >/dev/null 2>&1 || true
+    fi
+    if [[ -d /usr/local/lsws/admin/tmp ]]; then
+      touch /usr/local/lsws/admin/tmp/.lsphp_restart.txt 2>/dev/null || true
+    fi
+  else
+    local svc="plesk-php${mm/./}-fpm"
+    if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files "${svc}.service" >/dev/null 2>&1; then
+      systemctl reload "${svc}" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/ }"
+  s="${s//$'\r'/}"
+  printf '%s' "$s"
+}
+
+install_single_bin() {
+  local bin="$1"
+  validate_bin "$bin"
+  local ver mm arch prefix so_name ext_dir scan_dir meta latest_tag base_url tmp_so tmp_sha exp_sha got_sha ini_file
+  ver="$(probe_php_ver "$bin")"
+  mm="$(printf '%s' "$ver" | sed -n 's/^\([0-9]\+\.[0-9]\+\).*/\1/p')"
+  [[ -n "$mm" ]] || { echo "PHP sürümü okunamadı: $bin" >&2; exit 1; }
+
+  arch="$(uname -m)"
+  prefix="betaguard_lin"
+  if [[ "$arch" == "aarch64" || "$arch" == "arm64" ]]; then
+    prefix="betaguard_lin_arm64"
+  elif [[ "$arch" != "x86_64" && "$arch" != "amd64" ]]; then
+    echo "Desteklenmeyen mimari: $arch" >&2
+    exit 1
+  fi
+  so_name="${prefix}_${mm}.so"
+
+  ext_dir="$(read_ini_val "$bin" "extension_dir")"
+  scan_dir="$("$bin" -i 2>/dev/null | sed -n 's/^Scan this dir for additional \.ini files => //p' | head -n 1 | tr -d '\r')"
+  loaded_ini="$("$bin" -i 2>/dev/null | sed -n 's/^Loaded Configuration File => //p' | head -n 1 | tr -d '\r')"
+  if [[ -z "$ext_dir" || ! -d "$ext_dir" ]]; then
+    echo "extension_dir bulunamadı: $bin ($ext_dir)" >&2
+    exit 1
+  fi
+  if [[ -z "$scan_dir" || "$scan_dir" == "(none)" || ! -d "$scan_dir" ]]; then
+    echo "Ek .ini dizini (scan_dir) bulunamadı: $bin ($scan_dir)" >&2
+    exit 1
+  fi
+
+  meta="$(fetch_latest_meta)"
+  latest_tag="$(printf '%s' "$meta" | cut -f1)"
+  [[ -n "$latest_tag" ]] || latest_tag="v1.0.05"
+  base_url="https://github.com/betaguards/betaloader/releases/download/${latest_tag}"
+
+  tmp_so="$(mktemp /tmp/betaguard_so.XXXXXX)"
+  tmp_sha="$(mktemp /tmp/betaguard_sha.XXXXXX)"
+  trap 'rm -f "$tmp_so" "$tmp_sha"' RETURN
+
+  curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp_so" "${base_url}/${so_name}"
+  if curl -fsSL --connect-timeout 10 -o "$tmp_sha" "${base_url}/SHA256SUMS.txt"; then
+    exp_sha="$(grep -E "[[:space:]](linux|linux-arm64)/${so_name}\$" "$tmp_sha" | awk '{print $1}' | head -n 1 || true)"
+    if [[ -n "$exp_sha" ]]; then
+      got_sha="$(sha256sum "$tmp_so" | awk '{print $1}')"
+      if [[ "$got_sha" != "$exp_sha" ]]; then
+        echo "SHA-256 doğrulaması başarısız ($so_name)" >&2
+        exit 1
+      fi
+    fi
+  fi
+
+  # Atomik değiştirme: çalışan worker'ların belleğindeki .so dosyasını bozmadan güncelle
+  stage_so="${ext_dir}/${so_name}.tmp.$$"
+  install -m 0755 "$tmp_so" "$stage_so"
+  mv -f "$stage_so" "${ext_dir}/${so_name}"
+
+  # Çift yükleme (Module "betaguard" is already loaded -> SIGSEGV / 503) önlemi
+  strip_stray_betaguard_from_ini "$loaded_ini"
+  for old_ini in "${scan_dir}"/*betaguard*.ini; do
+    if [[ -f "$old_ini" && "$old_ini" != "${scan_dir}/99-betaguard.ini" ]]; then
+      rm -f "$old_ini"
+    fi
+  done
+
+  ini_file="${scan_dir}/99-betaguard.ini"
+  cat > "$ini_file" <<EOF
+; BetaGuard PHP Loader (${latest_tag})
+zend_extension=${so_name}
+betaguard.enable=1
+betaguard.block_debuggers=1
+betaguard.strict_preload=0
+EOF
+  chmod 0644 "$ini_file"
+
+  # Yükleme sağlık doğrulaması: uyarı/çökme varsa otomatik geri al (503 önlemi)
+  local check_err check_ver
+  check_err="$("$bin" -v 2>&1 >/dev/null || true)"
+  check_ver="$(probe_loader_ver "$bin")"
+  if [[ -z "$check_ver" ]] || printf '%s' "$check_err" | grep -iqE 'already loaded|fatal error|segfault'; then
+    rm -f "$ini_file"
+    reload_handler "$bin" "$mm"
+    echo "Kurulum doğrulaması başarısız, geri alındı (${bin}): ${check_err:-sürüm okunamadı}" >&2
+    exit 1
+  fi
+
+  reload_handler "$bin" "$mm"
+  if command -v plesk >/dev/null 2>&1; then
+    plesk bin php_handler --reread >/dev/null 2>&1 || true
+  fi
+  echo "Kuruldu: ${bin} (${so_name}, ${check_ver})"
+}
+
+uninstall_single_bin() {
+  local bin="$1"
+  validate_bin "$bin"
+  local ver mm ext_dir scan_dir removed=0
+  ver="$(probe_php_ver "$bin")"
+  mm="$(printf '%s' "$ver" | sed -n 's/^\([0-9]\+\.[0-9]\+\).*/\1/p')"
+  ext_dir="$(read_ini_val "$bin" "extension_dir")"
+  scan_dir="$("$bin" -i 2>/dev/null | sed -n 's/^Scan this dir for additional \.ini files => //p' | head -n 1 | tr -d '\r')"
+  loaded_ini="$("$bin" -i 2>/dev/null | sed -n 's/^Loaded Configuration File => //p' | head -n 1 | tr -d '\r')"
+
+  if [[ -n "$loaded_ini" && "$loaded_ini" != "(none)" ]] && grep -iq 'betaguard' "$loaded_ini" 2>/dev/null; then
+    strip_stray_betaguard_from_ini "$loaded_ini"
+    removed=1
+  fi
+  if [[ -n "$scan_dir" && -d "$scan_dir" ]]; then
+    for old_ini in "${scan_dir}"/*betaguard*.ini; do
+      if [[ -f "$old_ini" ]]; then
+        rm -f "$old_ini"
+        removed=1
+      fi
+    done
+  fi
+  if [[ -n "$ext_dir" ]]; then
+    for f in "${ext_dir}"/betaguard_lin_*.so; do
+      if [[ -e "$f" ]]; then
+        rm -f "$f"
+        removed=1
+      fi
+    done
+  fi
+  [[ -n "$mm" ]] && reload_handler "$bin" "$mm"
+  if command -v plesk >/dev/null 2>&1; then
+    plesk bin php_handler --reread >/dev/null 2>&1 || true
+  fi
+  if [[ "$removed" -eq 1 ]]; then
+    echo "Kaldırıldı: ${bin}"
+  else
+    echo "Zaten kurulu değildi: ${bin}"
+  fi
+}
+
+case "$ACTION" in
+  status)
+    emit_status_json
+    ;;
+  check-update)
+    meta="$(fetch_latest_meta)"
+    latest_tag="$(printf '%s' "$meta" | cut -f1)"
+    release_url="$(printf '%s' "$meta" | cut -f2)"
+    latest_norm="$(ver_norm "$latest_tag")"
+    update_available="false"
+    installed_json=""
+    seen_vers="|"
+    first=1
+    for bin in /opt/plesk/php/8.{1,2,3,4,5,6}/bin/php /usr/local/lsws/lsphp8{1,2,3,4,5,6}/bin/lsphp; do
+      [[ -x "$bin" ]] || continue
+      lver="$(probe_loader_ver "$bin")"
+      [[ -n "$lver" ]] || continue
+      lver_norm="$(ver_norm "$lver")"
+      if [[ -n "$latest_norm" && "$lver_norm" != "$latest_norm" ]]; then
+        update_available="true"
+      fi
+      case "$seen_vers" in
+        *"|${lver}|"*) continue ;;
+      esac
+      seen_vers="${seen_vers}${lver}|"
+      [[ $first -eq 0 ]] && installed_json="${installed_json},"
+      first=0
+      installed_json="${installed_json}\"$(json_escape "$lver")\""
+    done
+    printf '{"latest_version":"%s","installed_versions":[%s],"update_available":%s,"release_url":"%s"}\n' \
+      "$(json_escape "$latest_tag")" "$installed_json" "$update_available" "$(json_escape "$release_url")"
+    ;;
+  install-bin)
+    install_single_bin "$ARG2"
+    ;;
+  uninstall-bin)
+    uninstall_single_bin "$ARG2"
+    ;;
+  install|update)
+    meta="$(fetch_latest_meta)"
+    latest_tag="$(printf '%s' "$meta" | cut -f1)"
+    if [[ -n "$latest_tag" ]]; then
+      curl -fsSL "$INSTALL_URL" | bash -s -- --version "$latest_tag"
+    else
+      curl -fsSL "$INSTALL_URL" | bash
+    fi
+    if command -v plesk >/dev/null 2>&1; then
+      plesk bin php_handler --reread >/dev/null 2>&1 || true
+    fi
+    ;;
+  uninstall)
+    curl -fsSL "$INSTALL_URL" | bash -s -- --uninstall
+    if command -v plesk >/dev/null 2>&1; then
+      plesk bin php_handler --reread >/dev/null 2>&1 || true
+    fi
+    ;;
+  *)
+    echo "Usage: betaguardctl {status|check-update|install|update|uninstall|install-bin <bin>|uninstall-bin <bin>}" >&2
+    exit 1
+    ;;
+esac

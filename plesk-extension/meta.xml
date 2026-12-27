@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<module>
+  <id>betaloader</id>
+  <name>BetaLoader</name>
+  <description>Install, verify, and update BetaGuard PHP 8.1-8.6 Zend loaders across Plesk PHP-FPM and LiteSpeed LSPHP handlers with one click.</description>
+  <description xml:lang="tr-TR">Plesk PHP-FPM ve LiteSpeed LSPHP (PHP 8.1-8.6) işleyicileri için BetaGuard Zend yükleyicilerini tek tıkla kurar, doğrular ve GitHub üzerinden günceller.</description>
+  <version>1.0.5</version>
+  <release>1</release>
+  <vendor>BetaSoft</vendor>
+  <url>https://betasoft.com.tr</url>
+  <support_url>https://betasoft.com.tr</support_url>
+  <plesk_min_version>18.0.0</plesk_min_version>
+  <category>developer</category>
+</module>
